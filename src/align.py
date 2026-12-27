@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 import time
-import unicodedata
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+import numpy as np
 import torch
 import torchaudio
 from sqlalchemy.orm import Session
@@ -25,7 +26,73 @@ CTC_ALIGNER_INSTALL_HINT = (
     "  pip install ctc-forced-aligner"
 )
 
-_ARABIC_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED]")
+# Phonetic romanization mapping from Arabic letters & harakat to MMS_FA Latin labels.
+_ARABIC_TO_MMS: dict[str, str] = {
+    "\u0621": "'",  # hamza
+    "\u0622": "a",  # alif madda
+    "\u0623": "a",  # alif hamza above
+    "\u0624": "u",  # waw hamza
+    "\u0625": "i",  # alif hamza below
+    "\u0626": "y",  # ya hamza
+    "\u0627": "a",  # alif
+    "\u0628": "b",  # ba
+    "\u0629": "t",  # ta marbuta
+    "\u062a": "t",  # ta
+    "\u062b": "s",  # tha
+    "\u062c": "j",  # jim
+    "\u062d": "h",  # ha
+    "\u062e": "k",  # kha
+    "\u062f": "d",  # dal
+    "\u0630": "z",  # dhal
+    "\u0631": "r",  # ra
+    "\u0632": "z",  # zay
+    "\u0633": "s",  # sin
+    "\u0634": "s",  # shin
+    "\u0635": "s",  # sad
+    "\u0636": "d",  # dad
+    "\u0637": "t",  # ta
+    "\u0638": "z",  # za
+    "\u0639": "a",  # ayn
+    "\u063a": "g",  # ghayn
+    "\u0641": "f",  # fa
+    "\u0642": "q",  # qaf
+    "\u0643": "k",  # kaf
+    "\u0644": "l",  # lam
+    "\u0645": "m",  # mim
+    "\u0646": "n",  # nun
+    "\u0647": "h",  # ha
+    "\u0648": "w",  # waw
+    "\u0649": "a",  # alif maqsura
+    "\u064a": "y",  # ya
+    "\u0671": "a",  # alif wasla
+    "\u064e": "a",  # fatha
+    "\u064f": "u",  # damma
+    "\u0650": "i",  # kasra
+    "\u0670": "a",  # superscript alif
+}
+_MMS_ALLOWED_CHARS = set("abcdefghijklmnopqrstuvwxyz'")
+
+
+def _normalize_arabic_for_mms(word: str) -> str:
+    """Romanize Arabic Uthmani word into MMS_FA label characters."""
+    out: list[str] = []
+    for ch in word:
+        if ch in _ARABIC_TO_MMS:
+            out.append(_ARABIC_TO_MMS[ch])
+        elif ch.lower() in _MMS_ALLOWED_CHARS:
+            out.append(ch.lower())
+    return "".join(out)
+
+
+def _load_mono_wav_tensor(wav_path: Path) -> tuple[torch.Tensor, int]:
+    """Load a 16-bit PCM WAV file into a float32 tensor of shape (1, samples)."""
+    with wave.open(str(wav_path), "rb") as wf:
+        sample_rate = wf.getframerate()
+        n_frames = wf.getnframes()
+        raw_bytes = wf.readframes(n_frames)
+    samples = np.frombuffer(raw_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+    waveform = torch.from_numpy(samples).unsqueeze(0)
+    return waveform, sample_rate
 
 
 @dataclass(frozen=True)
@@ -49,15 +116,6 @@ class AlignmentResult:
     latency_ms: int
     accuracy_score: float
     words: list[AlignedWord]
-
-
-def _normalize_arabic_for_mms(word: str) -> str:
-    """Strip tashkeel/diacritics and punctuation so words map cleanly to MMS_FA tokens."""
-    stripped = _ARABIC_DIACRITICS_RE.sub("", word)
-    cleaned = "".join(
-        ch for ch in stripped if unicodedata.category(ch).startswith("L")
-    )
-    return cleaned.lower()
 
 
 def _validate_wav(wav_path: Path) -> int:
@@ -86,14 +144,18 @@ def _align_with_torchaudio(
     tokenizer = bundle.get_tokenizer()
     aligner = bundle.get_aligner()
 
-    waveform, sample_rate = torchaudio.load(str(wav_path))
+    waveform, sample_rate = _load_mono_wav_tensor(wav_path)
     if sample_rate != bundle.sample_rate:
         waveform = torchaudio.functional.resample(waveform, sample_rate, bundle.sample_rate)
 
     raw_words = [w for w in text_uthmani.split() if w.strip()]
-    normalized_words = [_normalize_arabic_for_mms(w) for w in raw_words]
-    if not any(normalized_words):
+    paired = [(raw, _normalize_arabic_for_mms(raw)) for raw in raw_words]
+    paired = [(raw, norm) for raw, norm in paired if norm]
+    if not paired:
         raise ValueError("No alignable words found in text_uthmani.")
+
+    raw_words = [raw for raw, _ in paired]
+    normalized_words = [norm for _, norm in paired]
 
     with torch.inference_mode():
         emission, _ = model(waveform.to(device))
