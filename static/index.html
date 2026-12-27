@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Quran Listener MVP — Live Recitation</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --accent: #38bdf8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      display: flex;
+      justify-content: center;
+      padding: 1.5rem 1rem;
+    }
+    .container {
+      width: 100%;
+      max-width: 720px;
+      background: var(--card);
+      border-radius: 16px;
+      padding: 1.5rem;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    }
+    h1 {
+      margin: 0 0 1rem;
+      font-size: 1.25rem;
+      text-align: center;
+      color: var(--accent);
+      direction: ltr;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      align-items: center;
+      justify-content: center;
+      direction: ltr;
+      margin-bottom: 1.25rem;
+    }
+    label { font-size: 0.9rem; color: var(--muted); }
+    input[type="number"] {
+      width: 72px;
+      padding: 0.45rem 0.5rem;
+      border-radius: 8px;
+      border: 1px solid #334155;
+      background: #0f172a;
+      color: var(--text);
+      font-size: 0.95rem;
+    }
+    button {
+      padding: 0.55rem 1rem;
+      border: none;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn-load { background: #334155; color: var(--text); }
+    .btn-start { background: var(--green); color: #052e16; }
+    .btn-stop { background: var(--red); color: #fff; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .ayah-box {
+      background: #0f172a;
+      border-radius: 12px;
+      padding: 1.5rem;
+      min-height: 120px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.6rem;
+      justify-content: center;
+      align-items: center;
+      font-size: 2rem;
+      line-height: 2.8rem;
+      margin-bottom: 1rem;
+    }
+    .word { padding: 0.15rem 0.35rem; border-radius: 6px; transition: color 0.15s; }
+    .word.pending { color: var(--muted); }
+    .word.matched { color: var(--green); }
+    .word.missed { color: var(--red); }
+    .status-bar {
+      direction: ltr;
+      font-size: 0.9rem;
+      color: var(--muted);
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 0.75rem;
+    }
+    .transcript-box {
+      background: #0f172a;
+      border-radius: 8px;
+      padding: 0.75rem 1rem;
+      font-size: 1.1rem;
+      min-height: 48px;
+      color: var(--text);
+    }
+    .notice {
+      direction: ltr;
+      margin-top: 0.75rem;
+      color: #fbbf24;
+      font-size: 0.85rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>Quran Listener MVP — Live Mic Tester</h1>
+
+    <div class="controls">
+      <label>Surah <input id="surahInput" type="number" min="1" max="114" value="112" /></label>
+      <label>Ayah <input id="ayahInput" type="number" min="1" max="286" value="1" /></label>
+      <button id="loadBtn" class="btn-load">Load Ayah</button>
+      <button id="startBtn" class="btn-start">Start Listening</button>
+      <button id="stopBtn" class="btn-stop" disabled>Stop</button>
+    </div>
+
+    <div id="ayahBox" class="ayah-box">Loading...</div>
+
+    <div class="status-bar">
+      <span id="connStatus">Status: Idle</span>
+      <span id="progressText">Progress: 0%</span>
+    </div>
+
+    <div id="transcriptBox" class="transcript-box" placeholder="Live transcript..."></div>
+    <div id="noticeBox" class="notice"></div>
+  </div>
+
+  <script>
+    const surahInput = document.getElementById("surahInput");
+    const ayahInput = document.getElementById("ayahInput");
+    const loadBtn = document.getElementById("loadBtn");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const ayahBox = document.getElementById("ayahBox");
+    const connStatus = document.getElementById("connStatus");
+    const progressText = document.getElementById("progressText");
+    const transcriptBox = document.getElementById("transcriptBox");
+    const noticeBox = document.getElementById("noticeBox");
+
+    let ws = null;
+    let audioCtx = null;
+    let mediaStream = null;
+    let processor = null;
+
+    function renderWords(words) {
+      ayahBox.innerHTML = "";
+      for (const w of words) {
+        const span = document.createElement("span");
+        span.className = `word ${w.status || "pending"}`;
+        span.textContent = w.expected;
+        ayahBox.appendChild(span);
+      }
+    }
+
+    async function loadAyah() {
+      const s = surahInput.value;
+      const a = ayahInput.value;
+      noticeBox.textContent = "";
+      const resp = await fetch(`/api/ayah/${s}/${a}`);
+      if (!resp.ok) {
+        ayahBox.textContent = "Ayah not found in DB.";
+        return;
+      }
+      const data = await resp.json();
+      const words = data.text_uthmani.split(/\s+/).filter(Boolean).map((w, i) => ({
+        index: i,
+        expected: w,
+        status: "pending",
+      }));
+      renderWords(words);
+      progressText.textContent = "Progress: 0%";
+      transcriptBox.textContent = "";
+    }
+
+    function floatTo16BitPCM(float32Array) {
+      const buf = new ArrayBuffer(float32Array.length * 2);
+      const view = new DataView(buf);
+      for (let i = 0; i < float32Array.length; i++) {
+        const s = Math.max(-1, Math.min(1, float32Array[i]));
+        view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+      }
+      return buf;
+    }
+
+    async function startListening() {
+      await loadAyah();
+      const s = surahInput.value;
+      const a = ayahInput.value;
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      ws = new WebSocket(`${proto}://${location.host}/ws/listen/${s}/${a}`);
+
+      ws.onopen = async () => {
+        connStatus.textContent = "Status: Listening...";
+        startBtn.disabled = true;
+        stopBtn.disabled = false;
+
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        audioCtx = new AudioContext({ sampleRate: 16000 });
+        const source = audioCtx.createMediaStreamSource(mediaStream);
+        processor = audioCtx.createScriptProcessor(4096, 1, 1);
+        processor.onaudioprocess = (e) => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            const pcm = floatTo16BitPCM(e.inputBuffer.getChannelData(0));
+            ws.send(pcm);
+          }
+        };
+        source.connect(processor);
+        processor.connect(audioCtx.destination);
+      };
+
+      ws.onmessage = (event) => {
+        const payload = JSON.parse(event.data);
+        if (payload.error) {
+          noticeBox.textContent = payload.error;
+          return;
+        }
+        if (payload.notice) {
+          noticeBox.textContent = payload.notice;
+        }
+        if (payload.words) {
+          renderWords(payload.words);
+        }
+        if (typeof payload.progress === "number") {
+          progressText.textContent = `Progress: ${Math.round(payload.progress * 100)}%`;
+        }
+        if (payload.transcript !== undefined) {
+          transcriptBox.textContent = payload.transcript;
+        }
+      };
+
+      ws.onclose = () => {
+        connStatus.textContent = "Status: Disconnected";
+        startBtn.disabled = false;
+        stopBtn.disabled = true;
+      };
+    }
+
+    function stopListening() {
+      if (processor) { processor.disconnect(); processor = null; }
+      if (audioCtx) { audioCtx.close(); audioCtx = null; }
+      if (mediaStream) { mediaStream.getTracks().forEach((t) => t.stop()); mediaStream = null; }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send("stop");
+        ws.close();
+      }
+      ws = null;
+      connStatus.textContent = "Status: Stopped";
+      startBtn.disabled = false;
+      stopBtn.disabled = true;
+    }
+
+    loadBtn.addEventListener("click", loadAyah);
+    startBtn.addEventListener("click", startListening);
+    stopBtn.addEventListener("click", stopListening);
+    loadAyah();
+  </script>
+</body>
+</html>
