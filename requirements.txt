@@ -1,0 +1,9 @@
+torch
+torchaudio
+ctc-forced-aligner
+sqlalchemy
+alembic
+httpx
+groq
+python-dotenv
+pytest
